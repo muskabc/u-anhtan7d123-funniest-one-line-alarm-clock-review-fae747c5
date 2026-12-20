@@ -3,6 +3,7 @@
 
 import os
 import sys
+import tempfile
 from pathlib import Path
 
 ENTRY = (
@@ -11,11 +12,34 @@ ENTRY = (
 )
 
 
-def main() -> int:
-    if not 1 <= len(ENTRY) <= 140 or not ENTRY.strip() or "\n" in ENTRY:
-        raise ValueError("entry must be one non-blank line of 1-140 characters")
+MAX_ENTRY_CHARS = 140
+ENTRY_FILENAME = "entry.txt"
 
-    output_dir = Path(os.environ.get("OUTPUT_DIR", "/output"))
+
+def validate_entry(text: str) -> str:
+    """Return *text* unchanged, or reject anything that is not one line."""
+    problems: list[str] = []
+    if text != text.strip():
+        problems.append("leading or trailing whitespace")
+    if any(ord(char) < 32 or ord(char) == 127 for char in text):
+        problems.append("control characters")
+    if not text:
+        problems.append("empty text")
+    elif len(text) > MAX_ENTRY_CHARS:
+        problems.append(f"{len(text)} characters exceeds {MAX_ENTRY_CHARS}")
+    if problems:
+        raise ValueError("invalid entry: " + "; ".join(problems))
+    return text
+
+
+def resolve_output_dir() -> Path:
+    configured = os.environ.get("OUTPUT_DIR", "").strip()
+    return Path(configured) if configured else Path("/output")
+
+
+def main() -> int:
+    entry = validate_entry(ENTRY)
+    output_dir = resolve_output_dir()
     output_dir.mkdir(parents=True, exist_ok=True)
 
     # Clear only the contents, best-effort; never remove the directory
@@ -31,10 +55,32 @@ def main() -> int:
     except OSError:
         pass
 
-    target = output_dir / "entry.txt"
-    target.write_text(ENTRY + "\n", encoding="utf-8")
+    # Stage beside the destination, then rename, so a reader never sees a
+    # half-written entry and a failed write leaves no truncated file.
+    destination = output_dir / ENTRY_FILENAME
+    payload = (entry + "\n").encode("utf-8")
+    descriptor, staging_name = tempfile.mkstemp(
+        dir=output_dir, prefix=".entry-", suffix=".tmp"
+    )
+    staging = Path(staging_name)
     try:
-        os.chmod(target, 0o644)
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        try:
+            os.chmod(staging, 0o644)
+        except OSError:
+            pass
+        os.replace(staging, destination)
+    except BaseException:
+        try:
+            staging.unlink()
+        except OSError:
+            pass
+        raise
+    try:
+        os.chmod(destination, 0o644)
     except OSError:
         pass
     return 0
